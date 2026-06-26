@@ -1263,6 +1263,28 @@ var GoogleWorkspaceClient = class _GoogleWorkspaceClient {
     if (this._gmailTokenOverride) return this._gmailTokenOverride;
     return this.oauth.getAccessToken(this.env);
   }
+  /** Force-clear the cached OAuth token so the next token() call triggers a full refresh. */
+  clearTokenCache() {
+    this.oauth.cachedToken = null;
+  }
+  /**
+   * Execute a googleFetch call with one retry on 401. On the first 401,
+   * clears the cached token, fetches a fresh one, and retries. If the
+   * retry also fails, the error propagates.
+   */
+  async _fetchWithAuthRetry(url, options = {}) {
+    const t = await this.token();
+    try {
+      return await googleFetch(t, url, options);
+    } catch (err) {
+      if (err && err.message && err.message.includes("Google API error 401")) {
+        this.clearTokenCache();
+        const freshToken = await this.token();
+        return googleFetch(freshToken, url, options);
+      }
+      throw err;
+    }
+  }
   // ============================================
   // GMAIL
   // ============================================
@@ -3802,16 +3824,13 @@ Content-Type: application/pdf\r
   // GOOGLE BIGQUERY
   // ============================================
   async listBigQueryDatasets(projectId) {
-    const t = await this.token();
-    return googleFetch(t, `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets`);
+    return this._fetchWithAuthRetry(`https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets`);
   }
   async listBigQueryTables(projectId, datasetId) {
-    const t = await this.token();
-    return googleFetch(t, `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${datasetId}/tables`);
+    return this._fetchWithAuthRetry(`https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${datasetId}/tables`);
   }
   async runBigQueryQuery(projectId, query, options) {
-    const t = await this.token();
-    return googleFetch(t, `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/queries`, {
+    return this._fetchWithAuthRetry(`https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/queries`, {
       method: "POST",
       body: {
         query,
@@ -3822,8 +3841,7 @@ Content-Type: application/pdf\r
     });
   }
   async getBigQueryTable(projectId, datasetId, tableId) {
-    const t = await this.token();
-    return googleFetch(t, `https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${datasetId}/tables/${tableId}`);
+    return this._fetchWithAuthRetry(`https://bigquery.googleapis.com/bigquery/v2/projects/${projectId}/datasets/${datasetId}/tables/${tableId}`);
   }
   // ============================================
   // GOOGLE PUB/SUB
