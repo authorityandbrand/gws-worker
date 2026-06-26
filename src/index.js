@@ -1070,15 +1070,22 @@ var GoogleOAuthManager = class {
     this.cachedToken = { access_token: tokens.access_token, expires_at: tokens.expires_at };
     return tokens;
   }
-  /** Get a valid access token, refreshing if necessary */
-  async getAccessToken(env2) {
-    if (env2.GOOGLE_ACCESS_TOKEN) {
+  /** Get a valid access token, refreshing if necessary.
+   *  @param {object} env2 — Worker env bindings
+   *  @param {object} [opts]
+   *  @param {boolean} [opts.forceRefresh] — skip in-memory cache AND GOOGLE_AUTH
+   *    binding; go straight to refresh-token exchange with Google. Use after a
+   *    401/403 proves the cached token is stale.
+   */
+  async getAccessToken(env2, opts) {
+    const forceRefresh = opts?.forceRefresh === true;
+    if (!forceRefresh && env2.GOOGLE_ACCESS_TOKEN) {
       return env2.GOOGLE_ACCESS_TOKEN;
     }
-    if (this.cachedToken && Date.now() < this.cachedToken.expires_at) {
+    if (!forceRefresh && this.cachedToken && Date.now() < this.cachedToken.expires_at) {
       return this.cachedToken.access_token;
     }
-    if (env2.GOOGLE_AUTH) {
+    if (!forceRefresh && env2.GOOGLE_AUTH) {
       try {
         const r = await env2.GOOGLE_AUTH.fetch(new Request("http://internal/token"));
         if (r.ok) {
@@ -1097,7 +1104,9 @@ var GoogleOAuthManager = class {
         const obj = await this.r2.get(R2_GWS_PATH);
         if (obj) {
           const tokens = JSON.parse(await obj.text());
-          if (tokens.access_token && Date.now() < tokens.expires_at) {
+          // When force-refreshing, skip cached access_tokens — they may be the
+          // very token that just failed.  Only extract the refresh_token.
+          if (!forceRefresh && tokens.access_token && Date.now() < tokens.expires_at) {
             this.cachedToken = { access_token: tokens.access_token, expires_at: tokens.expires_at };
             return tokens.access_token;
           }
@@ -1111,7 +1120,7 @@ var GoogleOAuthManager = class {
       if (stored) {
         try {
           const tokens = JSON.parse(stored);
-          if (tokens.access_token && Date.now() < tokens.expires_at) {
+          if (!forceRefresh && tokens.access_token && Date.now() < tokens.expires_at) {
             this.cachedToken = { access_token: tokens.access_token, expires_at: tokens.expires_at };
             return tokens.access_token;
           }
@@ -1129,7 +1138,9 @@ var GoogleOAuthManager = class {
     // Parallelize: race GOOGLE_AUTH binding against direct Google token fetch.
     // GOOGLE_AUTH owns canonical KV — if it wins, no R2 update needed.
     // Direct fetch wins if binding is unavailable or slow — updates R2 only.
-    const googleAuthPromise = env2.GOOGLE_AUTH
+    // When forceRefresh is set, skip the binding entirely — it likely returns
+    // the same stale token that just failed at the API level.
+    const googleAuthPromise = (!forceRefresh && env2.GOOGLE_AUTH)
       ? env2.GOOGLE_AUTH.fetch(new Request("http://internal/token"))
           .then(async (r) => {
             if (!r.ok) throw new Error("binding non-ok");
@@ -1268,18 +1279,32 @@ var GoogleWorkspaceClient = class _GoogleWorkspaceClient {
     this.oauth.cachedToken = null;
   }
   /**
-   * Execute a googleFetch call with one retry on 401. On the first 401,
-   * clears the cached token, fetches a fresh one, and retries. If the
-   * retry also fails, the error propagates.
+   * Execute a googleFetch call with one retry on auth failure.
+   *
+   * On 401 or auth-related 403 (ACCESS_TOKEN_TYPE_UNSUPPORTED, invalid
+   * credentials, etc.), clears the in-memory cache and force-refreshes
+   * directly from Google (bypassing the GOOGLE_AUTH service binding, which
+   * may itself be returning a stale token). Retries the request once with
+   * the fresh token. If the retry also fails, the error propagates.
    */
   async _fetchWithAuthRetry(url, options = {}) {
     const t = await this.token();
     try {
       return await googleFetch(t, url, options);
     } catch (err) {
-      if (err && err.message && err.message.includes("Google API error 401")) {
+      const msg = err?.message || "";
+      const is401 = msg.includes("Google API error 401");
+      const isAuthRelated403 = msg.includes("Google API error 403") && (
+        msg.includes("ACCESS_TOKEN") ||
+        msg.includes("UNAUTHENTICATED") ||
+        msg.includes("Invalid Credentials") ||
+        msg.includes("invalid_token") ||
+        msg.includes("Token has been expired or revoked")
+      );
+      if (is401 || isAuthRelated403) {
+        console.warn(`[_fetchWithAuthRetry] Auth error on ${url}, force-refreshing token. Error: ${msg.slice(0, 200)}`);
         this.clearTokenCache();
-        const freshToken = await this.token();
+        const freshToken = await this.oauth.getAccessToken(this.env, { forceRefresh: true });
         return googleFetch(freshToken, url, options);
       }
       throw err;
